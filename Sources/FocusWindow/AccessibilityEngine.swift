@@ -37,6 +37,7 @@ final class FocusCoordinator {
     var onRailFrameNeeded: ((CGRect) -> Void)?
     var onOrderRailFront: (() -> Void)?
     var onOrderRailOut: (() -> Void)?
+    var onSwitchTransition: ((CGRect) -> Void)?
 
     private let logger = Logger(subsystem: "com.focuswindow.macos", category: "coordinator")
     private let defaultsWidthKey = "FocusWindow.unifiedChatWidth"
@@ -185,7 +186,8 @@ final class FocusCoordinator {
         UserDefaults.standard.set(Double(round(rect.height)), forKey: defaultsHeightKey)
     }
 
-    /// Instant switch between WeChat and QQ, enforcing FocusWindow's unified position & size.
+    /// Instant switch between WeChat and QQ, enforcing FocusWindow's unified position & size
+    /// without letting any overlapping third-party app jump above the chat window.
     func select(_ target: ChatApp, triggeredByKeyboard: Bool) {
         let previous = activeApp
 
@@ -202,6 +204,7 @@ final class FocusCoordinator {
             persistUnifiedSize(liveFrame)
         }
 
+        let isCrossAppSwitch = (previous != target) && !isHiddenWorkspace
         activeApp = target
         isHiddenWorkspace = false
         lastSwitchDate = Date()
@@ -209,21 +212,46 @@ final class FocusCoordinator {
         let gen = switchGeneration
         onRailFrameNeeded?(railFrameAppKit)
 
-        for other in ChatApp.allCases where other != target {
-            if let otherApp = runningApplication(for: other), !otherApp.isHidden {
-                otherApp.hide()
-            }
+        if isCrossAppSwitch {
+            onSwitchTransition?(chatFrameAppKit)
         }
 
+        // CRITICAL: Activate & raise the target chat app FIRST before hiding the previous chat app.
+        // Hiding the frontmost chat app first causes macOS WindowServer to promote whatever
+        // overlapping background app sits next in z-order above the chat workspace.
         if let running = runningApplication(for: target) {
             activateAndAlign(running, app: target, generation: gen)
             attachAXObserver(to: running)
+            hideOtherChatApps(except: target, generation: gen, delay: 0.025)
         } else {
             detachAXObserver()
             launchAndAlign(target, generation: gen)
+            hideOtherChatApps(except: target, generation: gen, delay: 0.22)
         }
 
         onOrderRailFront?()
+    }
+
+    private func hideOtherChatApps(except target: ChatApp, generation: Int, delay: TimeInterval) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self,
+                  self.switchGeneration == generation,
+                  self.activeApp == target,
+                  !self.isHiddenWorkspace else { return }
+
+            for other in ChatApp.allCases where other != target {
+                if let otherApp = self.runningApplication(for: other), !otherApp.isHidden {
+                    otherApp.hide()
+                }
+            }
+
+            // Re-assert target frontmost immediately after hiding the other chat app
+            // so WindowServer never elevates an overlapping third-party window.
+            if let running = self.runningApplication(for: target) {
+                self.promoteToFront(running, app: target)
+            }
+            self.onOrderRailFront?()
+        }
     }
 
     func realignActiveWindow() {
@@ -287,6 +315,7 @@ final class FocusCoordinator {
         onRailFrameNeeded?(railFrameAppKit)
         if hasAccessibilityPermission,
            let running = runningApplication(for: activeApp) {
+            promoteToFront(running, app: activeApp)
             enforceUnifiedFrame(chatFrameAppKit, on: running, app: activeApp, generation: gen)
         }
         onOrderRailFront?()
@@ -302,15 +331,21 @@ final class FocusCoordinator {
 
     func handleExternalAppActivated(_ app: NSRunningApplication) {
         if let matched = matchChatApp(app) {
+            // Ignore echo activation caused by our own select() so pending hide/realign timers stay intact
+            if matched == activeApp,
+               !isHiddenWorkspace,
+               Date().timeIntervalSince(lastSwitchDate) < 0.35 {
+                onOrderRailFront?()
+                return
+            }
+
             isHiddenWorkspace = false
             lastSwitchDate = Date()
             switchGeneration += 1
             let gen = switchGeneration
             if matched != activeApp {
                 activeApp = matched
-                for other in ChatApp.allCases where other != matched {
-                    runningApplication(for: other)?.hide()
-                }
+                hideOtherChatApps(except: matched, generation: gen, delay: 0.04)
             }
             if hasAccessibilityPermission {
                 if let win = primaryWindow(for: app) {
@@ -325,6 +360,17 @@ final class FocusCoordinator {
             attachAXObserver(to: app)
             onRailFrameNeeded?(railFrameAppKit)
             onOrderRailFront?()
+            return
+        }
+
+        // If WindowServer involuntarily bounced focus to an overlapping third-party app
+        // during our brief switch window, immediately pull the active chat app back on top.
+        if !isHiddenWorkspace,
+           Date().timeIntervalSince(lastSwitchDate) < 0.25,
+           app.bundleIdentifier != Bundle.main.bundleIdentifier,
+           let running = runningApplication(for: activeApp) {
+            promoteToFront(running, app: activeApp)
+            onOrderRailFront?()
         }
     }
 
@@ -332,12 +378,17 @@ final class FocusCoordinator {
 
     func beginRailDrag() {
         isRailDragging = true
-        if hasAccessibilityPermission,
-           let running = runningApplication(for: activeApp) {
-            draggedTargetWindow = primaryWindow(for: running)
+        isHiddenWorkspace = false
+        lastSwitchDate = Date()
+        if let running = runningApplication(for: activeApp) {
+            let win = hasAccessibilityPermission ? primaryWindow(for: running) : nil
+            draggedTargetWindow = win
+            // Immediately bring the active chat window + rail together to the front on drag start
+            promoteToFront(running, app: activeApp, window: win)
         } else {
             draggedTargetWindow = nil
         }
+        onOrderRailFront?()
     }
 
     func updateRailOrigin(_ newRailOrigin: CGPoint) {
@@ -358,7 +409,8 @@ final class FocusCoordinator {
 
     func endRailDrag() {
         isRailDragging = false
-        let targetWin = draggedTargetWindow ?? runningApplication(for: activeApp).flatMap { primaryWindow(for: $0) }
+        let running = runningApplication(for: activeApp)
+        let targetWin = draggedTargetWindow ?? running.flatMap { primaryWindow(for: $0) }
         draggedTargetWindow = nil
         if hasAccessibilityPermission, let win = targetWin {
             applyAppKitFrame(chatFrameAppKit, to: win)
@@ -367,7 +419,11 @@ final class FocusCoordinator {
                 chatFrameAppKit.origin = actual.origin
                 onRailFrameNeeded?(railFrameAppKit)
             }
+            if let running, !running.isActive {
+                promoteToFront(running, app: activeApp, window: win)
+            }
         }
+        onOrderRailFront?()
     }
 
     // MARK: - Event-Driven AXObserver
@@ -424,6 +480,31 @@ final class FocusCoordinator {
 
     // MARK: - Private Window Coordination
 
+    /// Authoritatively bring the target chat app and its main window above any overlapping apps
+    /// (works reliably on macOS 14/15 even when triggered from a non-activating panel).
+    private func promoteToFront(_ running: NSRunningApplication, app: ChatApp, window: AXUIElement? = nil) {
+        running.unhide()
+
+        if hasAccessibilityPermission {
+            let appElement = AXUIElementCreateApplication(running.processIdentifier)
+            AXUIElementSetMessagingTimeout(appElement, 0.25)
+            AXUIElementSetAttributeValue(appElement, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+
+            if let win = window ?? primaryWindow(for: running) {
+                var minimizedRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(win, kAXMinimizedAttribute as CFString, &minimizedRef) == .success,
+                   let isMinimized = minimizedRef as? Bool, isMinimized {
+                    AXUIElementSetAttributeValue(win, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+                }
+                AXUIElementSetAttributeValue(win, kAXMainAttribute as CFString, kCFBooleanTrue)
+                AXUIElementPerformAction(win, kAXRaiseAction as CFString)
+            }
+        }
+
+        // Belt-and-suspenders AppKit activation alongside AXFrontmost
+        _ = running.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
+    }
+
     private func launchAndAlign(_ app: ChatApp, generation: Int) {
         guard let url = app.resolveAppURL() else {
             statusMessage = "未检测到 \(app.displayName)，请确认已安装"
@@ -464,7 +545,7 @@ final class FocusCoordinator {
         if let win = primaryWindow(for: running) {
             applyAppKitFrame(rect, to: win)
         }
-        // Re-assert unified size & position after unhide/switch settles (WeChat & QQ often resist single-shot resize)
+        // Re-assert unified size, position & frontmost z-order after unhide/switch settles
         for delay in [0.08, 0.24] {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
                 guard let self,
@@ -475,23 +556,31 @@ final class FocusCoordinator {
                       self.hasAccessibilityPermission,
                       let win = self.primaryWindow(for: running) else { return }
                 self.applyAppKitFrame(self.chatFrameAppKit, to: win)
+                if !running.isActive {
+                    self.promoteToFront(running, app: app, window: win)
+                }
                 self.onRailFrameNeeded?(self.railFrameAppKit)
+                self.onOrderRailFront?()
             }
         }
     }
 
     private func activateAndAlign(_ running: NSRunningApplication, app: ChatApp, generation: Int) {
         running.unhide()
-        running.activate(options: [.activateAllWindows])
 
-        guard hasAccessibilityPermission else { return }
+        guard hasAccessibilityPermission else {
+            _ = running.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
+            return
+        }
+
         if let win = primaryWindow(for: running) {
             var minimizedRef: CFTypeRef?
             if AXUIElementCopyAttributeValue(win, kAXMinimizedAttribute as CFString, &minimizedRef) == .success,
                let isMinimized = minimizedRef as? Bool, isMinimized {
                 AXUIElementSetAttributeValue(win, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
             }
-            AXUIElementPerformAction(win, kAXRaiseAction as CFString)
+            applyAppKitFrame(chatFrameAppKit, to: win)
+            promoteToFront(running, app: app, window: win)
             enforceUnifiedFrame(chatFrameAppKit, on: running, app: app, generation: generation)
         } else {
             if let url = app.resolveAppURL() {
@@ -644,18 +733,28 @@ final class FocusCoordinator {
         }
     }
 
-    /// Apply Size -> Position -> Size so macOS Electron/Qt windows (QQ/WeChat) reliably adopt both position & unified size.
+    /// Diff-aware frame application: skips redundant AX writes when already aligned (eliminating
+    /// Electron/Qt edge repaints), and only re-asserts size if the window resisted the first resize.
     private func applyAppKitFrame(_ rect: CGRect, to window: AXUIElement) {
+        let current = readAppKitFrame(of: window)
+        let needsPos = current.map { abs($0.minX - rect.minX) > 1.0 || abs($0.minY - rect.minY) > 1.0 } ?? true
+        let needsSize = current.map { abs($0.width - rect.width) > 1.0 || abs($0.height - rect.height) > 1.0 } ?? true
+        guard needsPos || needsSize else { return }
+
         var axSize = CGSize(width: rect.width, height: rect.height)
         var axPoint = CGPoint(x: rect.minX, y: primaryScreenMaxY - rect.maxY)
-        if let sizeValue = AXValueCreate(.cgSize, &axSize) {
+        if needsSize, let sizeValue = AXValueCreate(.cgSize, &axSize) {
             AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, sizeValue)
         }
-        if let posValue = AXValueCreate(.cgPoint, &axPoint) {
+        if needsPos, let posValue = AXValueCreate(.cgPoint, &axPoint) {
             AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, posValue)
         }
-        if let sizeValue = AXValueCreate(.cgSize, &axSize) {
-            AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, sizeValue)
+        if needsSize {
+            let after = readAppKitFrame(of: window)
+            let stillNeedsSize = after.map { abs($0.width - rect.width) > 1.0 || abs($0.height - rect.height) > 1.0 } ?? false
+            if stillNeedsSize, let sizeValue = AXValueCreate(.cgSize, &axSize) {
+                AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, sizeValue)
+            }
         }
     }
 

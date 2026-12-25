@@ -348,6 +348,8 @@ private struct DragHandleNSView: NSViewRepresentable {
         private var initialMouseScreen: CGPoint = .zero
         private var initialWindowOrigin: CGPoint = .zero
 
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
         override func mouseDown(with event: NSEvent) {
             guard let win = window else { return }
             initialMouseScreen = NSEvent.mouseLocation

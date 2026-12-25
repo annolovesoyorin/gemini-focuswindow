@@ -1,4 +1,5 @@
 import AppKit
+import QuartzCore
 import SwiftUI
 
 final class RailPanel: NSPanel {
@@ -6,11 +7,78 @@ final class RailPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 }
 
+/// Click-through, shadowless frosted-glass veil that softly masks the 1-frame
+/// cross-process window handoff when switching between WeChat and QQ.
+final class TransitionVeilPanel: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+
+    private let effectView = NSVisualEffectView()
+    private var animationToken: Int = 0
+
+    init() {
+        super.init(
+            contentRect: .zero,
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        level = .normal
+        isOpaque = false
+        backgroundColor = .clear
+        hasShadow = false
+        ignoresMouseEvents = true
+        hidesOnDeactivate = false
+        collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .transient]
+
+        effectView.material = .hudWindow
+        effectView.blendingMode = .behindWindow
+        effectView.state = .active
+        effectView.wantsLayer = true
+        effectView.layer?.cornerRadius = 11
+        effectView.layer?.cornerCurve = .continuous
+        effectView.layer?.masksToBounds = true
+        contentView = effectView
+    }
+
+    func playCrossfade(in frame: CGRect) {
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+
+        animationToken += 1
+        let token = animationToken
+
+        setFrame(frame, display: false)
+        alphaValue = 0.26
+        orderFrontRegardless()
+
+        // Hold briefly across the 25ms cross-app handoff, then dissolve smoothly
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.035) { [weak self] in
+            guard let self, self.animationToken == token else { return }
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = 0.16
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                self.animator().alphaValue = 0.0
+            }, completionHandler: { [weak self] in
+                Task { @MainActor in
+                    guard let self, self.animationToken == token else { return }
+                    self.orderOut(nil)
+                }
+            })
+        }
+    }
+
+    func cancel() {
+        animationToken += 1
+        orderOut(nil)
+    }
+}
+
 @main
 @MainActor
 final class FocusWindowApp: NSObject, NSApplicationDelegate {
     private var coordinator: FocusCoordinator!
     private var railPanel: RailPanel!
+    private var transitionVeil: TransitionVeilPanel!
     private var hotKeyManager: GlobalHotKeyManager!
     private var statusItem: NSStatusItem!
     private var workspaceObserver: NSObjectProtocol?
@@ -27,18 +95,30 @@ final class FocusWindowApp: NSObject, NSApplicationDelegate {
         coordinator = FocusCoordinator()
 
         setupRailPanel()
+        transitionVeil = TransitionVeilPanel()
         setupStatusBarItem()
         setupHotKeys()
         setupWorkspaceObserver()
 
         coordinator.onRailFrameNeeded = { [weak self] frame in
-            self?.railPanel.setFrame(frame, display: true)
+            guard let panel = self?.railPanel else { return }
+            let cur = panel.frame
+            if abs(cur.minX - frame.minX) > 0.5
+                || abs(cur.minY - frame.minY) > 0.5
+                || abs(cur.width - frame.width) > 0.5
+                || abs(cur.height - frame.height) > 0.5 {
+                panel.setFrame(frame, display: true)
+            }
         }
         coordinator.onOrderRailFront = { [weak self] in
-            self?.railPanel.orderFront(nil)
+            self?.railPanel.orderFrontRegardless()
         }
         coordinator.onOrderRailOut = { [weak self] in
+            self?.transitionVeil.cancel()
             self?.railPanel.orderOut(nil)
+        }
+        coordinator.onSwitchTransition = { [weak self] chatFrame in
+            self?.transitionVeil.playCrossfade(in: chatFrame)
         }
 
         coordinator.start()
@@ -65,6 +145,7 @@ final class FocusWindowApp: NSObject, NSApplicationDelegate {
             defer: false
         )
         panel.level = .normal
+        panel.becomesKeyOnlyIfNeeded = true
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = true
